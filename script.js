@@ -213,42 +213,277 @@ $$('.kegiatan-card, #arsitektur .grid > div, .tilt-card').forEach(card => {
 });
 
 /* ==========================================================================
-   5. JADWAL SHOLAT OTOMATIS SURAKARTA & COUNTDOWN TIMER
+   5. JADWAL SHOLAT REAL-TIME (ALADHAN API KEMENAG), HIJRIAH, CUACA & AL-QUR'AN
    ========================================================================== */
-const PRAYER_SCHEDULE = {
-    Imsak: '03:45',
-    Subuh: '03:55',
-    Terbit: '05:15',
-    Dhuha: '05:42',
-    Dzuhur: '11:32',
-    Ashar: '14:54',
-    Maghrib: '17:46',
-    Isya: '18:59'
+
+const MASJID_COORDS = {
+    lat: -7.5525049,
+    lon: 110.825151
 };
 
-function format2Digits(n) { return n < 10 ? '0' + n : n; }
+// Jadwal sholat default (digunakan sebagai fallback cepat sebelum API merespons)
+const PRAYER_SCHEDULE = {
+    Imsak: '03:37',
+    Subuh: '03:47',
+    Terbit: '05:12',
+    Dhuha: '05:40',
+    Dzuhur: '11:28',
+    Ashar: '14:55',
+    Maghrib: '17:45',
+    Isya: '19:01'
+};
+
+// Format angka menjadi dua digit
+function format2Digits(n) {
+    return n < 10 ? '0' + n : n;
+}
+
+/* =========================================================
+   API 1: ALADHAN - JADWAL SHOLAT KEMENAG RI & TANGGAL HIJRIAH
+   ========================================================= */
+
+async function fetchLivePrayerAndHijri() {
+    const hijriEl = $('#live-hijri');
+    const statusEl = $('#prayer-api-status');
+
+    try {
+        const now = new Date();
+        const day = String(now.getDate()).padStart(2, '0');
+        const month = String(now.getMonth() + 1).padStart(2, '0');
+        const year = now.getFullYear();
+        const date = `${day}-${month}-${year}`;
+
+        // Method 20 = Kementerian Agama Republik Indonesia (Kemenag RI)
+        const apiURL =
+            `https://api.aladhan.com/v1/timings/${date}` +
+            `?latitude=${MASJID_COORDS.lat}&longitude=${MASJID_COORDS.lon}&method=20`;
+
+        const response = await fetch(apiURL, {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' }
+        });
+
+        if (!response.ok) {
+            throw new Error('Gagal mengambil data API Aladhan');
+        }
+
+        const result = await response.json();
+        if (result.code !== 200 || !result.data?.timings) {
+            throw new Error('Data jadwal sholat tidak tersedia');
+        }
+
+        const t = result.data.timings;
+        const cleanTime = str => String(str || '').split(' ')[0].slice(0, 5);
+
+        PRAYER_SCHEDULE.Imsak = cleanTime(t.Imsak) || PRAYER_SCHEDULE.Imsak;
+        PRAYER_SCHEDULE.Subuh = cleanTime(t.Fajr) || PRAYER_SCHEDULE.Subuh;
+        PRAYER_SCHEDULE.Terbit = cleanTime(t.Sunrise) || PRAYER_SCHEDULE.Terbit;
+        PRAYER_SCHEDULE.Dzuhur = cleanTime(t.Dhuhr) || PRAYER_SCHEDULE.Dzuhur;
+        PRAYER_SCHEDULE.Ashar = cleanTime(t.Asr) || PRAYER_SCHEDULE.Ashar;
+        PRAYER_SCHEDULE.Maghrib = cleanTime(t.Maghrib) || PRAYER_SCHEDULE.Maghrib;
+        PRAYER_SCHEDULE.Isya = cleanTime(t.Isha) || PRAYER_SCHEDULE.Isya;
+
+        // Perbarui tampilan angka pada setiap kartu sholat
+        $$('.prayer-card').forEach(card => {
+            const key = card.dataset.prayer;
+            const timeHeading = card.querySelector('h4');
+            if (key && timeHeading && PRAYER_SCHEDULE[key]) {
+                timeHeading.innerText = PRAYER_SCHEDULE[key];
+            }
+        });
+
+        // Perbarui tanggal Hijriah otomatis dari respons yang sama
+        if (hijriEl && result.data.date?.hijri) {
+            const hijri = result.data.date.hijri;
+            hijriEl.innerText = `${hijri.day} ${hijri.month.en} ${hijri.year} H`;
+        }
+
+        if (statusEl) {
+            const readable = result.data.date?.readable || date;
+            statusEl.innerHTML =
+                `<i class="fa-solid fa-circle-check text-emerald-500"></i> Standar Kemenag RI • ${readable}`;
+        }
+
+        updatePrayerTimesAndCountdown();
+    } catch (error) {
+        if (hijriEl && hijriEl.innerText.includes('Memuat')) {
+            hijriEl.innerText = '1448 H • Kota Surakarta';
+        }
+        if (statusEl) {
+            statusEl.innerHTML =
+                `<i class="fa-solid fa-mosque text-sky-500"></i> Standar Perhitungan: Kementerian Agama Republik Indonesia (Kemenag RI)`;
+        }
+    }
+}
+
+/* =========================================================
+   API 2: OPEN-METEO - CUACA REAL-TIME SURAKARTA
+   ========================================================= */
+
+function decodeWeatherCode(code) {
+    if (code === 0) return { label: 'Cerah', icon: 'fa-sun text-amber-400' };
+    if (code >= 1 && code <= 3) return { label: 'Cerah Berawan', icon: 'fa-cloud-sun text-amber-300' };
+    if (code === 45 || code === 48) return { label: 'Berkabut', icon: 'fa-smog text-slate-300' };
+    if (code >= 51 && code <= 67) return { label: 'Hujan Ringan', icon: 'fa-cloud-rain text-sky-400' };
+    if (code >= 80 && code <= 82) return { label: 'Hujan Deras', icon: 'fa-cloud-showers-heavy text-sky-400' };
+    if (code >= 95) return { label: 'Hujan Petir', icon: 'fa-cloud-bolt text-amber-400' };
+    return { label: 'Berawan', icon: 'fa-cloud text-slate-300' };
+}
+
+async function fetchSurakartaWeather() {
+    const topWeatherEl = $('#live-weather');
+    const locWeatherEl = $('#lokasi-weather');
+
+    try {
+        const apiURL =
+            `https://api.open-meteo.com/v1/forecast?latitude=${MASJID_COORDS.lat}&longitude=${MASJID_COORDS.lon}` +
+            `&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&timezone=Asia%2FJakarta`;
+
+        const response = await fetch(apiURL);
+        if (!response.ok) throw new Error('Gagal mengambil API cuaca');
+
+        const result = await response.json();
+        const cur = result.current;
+        if (!cur) throw new Error('Data cuaca kosong');
+
+        const temp = Math.round(cur.temperature_2m);
+        const humidity = cur.relative_humidity_2m;
+        const wind = cur.wind_speed_10m;
+        const info = decodeWeatherCode(cur.weather_code);
+
+        if (topWeatherEl) {
+            topWeatherEl.innerHTML =
+                `<i class="fa-solid ${info.icon} mr-1.5"></i>` +
+                `<span>${temp}°C ${info.label} • Solo</span>`;
+        }
+        if (locWeatherEl) {
+            locWeatherEl.innerHTML =
+                `<span class="font-bold text-slate-800 dark:text-white">${temp}°C (${info.label})</span> ` +
+                `• Kelembapan ${humidity}% • Angin ${wind} km/j`;
+        }
+    } catch (error) {
+        if (topWeatherEl) {
+            topWeatherEl.innerHTML = `<i class="fa-solid fa-cloud-sun mr-1.5"></i><span>Surakarta, Jawa Tengah</span>`;
+        }
+        if (locWeatherEl) {
+            locWeatherEl.innerText = 'Cerah Berawan • Surakarta, Jawa Tengah';
+        }
+    }
+}
+
+/* =========================================================
+   API 3: ALQURAN CLOUD - AYAT PILIHAN & AUDIO MUROTTAL LIVE
+   ========================================================= */
+
+const CURATED_AYAHS = ['9:18', '2:186', '24:36', '29:45', '13:28', '2:152', '3:96'];
+let currentAyahIndex = 1; // Mulai dari 2:186
+let quranAudioPlayer = null;
+let currentQuranAudioUrl = '';
+
+async function fetchQuranAyah(advanceNext = false) {
+    const arabicEl = $('#quran-arabic');
+    const transEl = $('#quran-translation');
+    const refEl = $('#quran-ref');
+    if (!arabicEl || !transEl || !refEl) return;
+
+    if (advanceNext) {
+        currentAyahIndex = (currentAyahIndex + 1) % CURATED_AYAHS.length;
+        if (quranAudioPlayer && !quranAudioPlayer.paused) {
+            quranAudioPlayer.pause();
+            updateQuranAudioButton(false);
+        }
+    }
+
+    const ayahKey = CURATED_AYAHS[currentAyahIndex];
+
+    try {
+        const apiURL = `https://api.alquran.cloud/v1/ayah/${ayahKey}/editions/quran-uthmani,id.indonesian,ar.alafasy`;
+        const response = await fetch(apiURL);
+        if (!response.ok) throw new Error('Gagal mengambil API Al-Qur\'an');
+
+        const result = await response.json();
+        const editions = result.data;
+        if (result.code !== 200 || !Array.isArray(editions) || editions.length < 3) {
+            throw new Error('Format data Al-Qur\'an tidak valid');
+        }
+
+        const arab = editions[0];
+        const indo = editions[1];
+        const audioEd = editions[2];
+
+        arabicEl.innerText = arab.text;
+        transEl.innerText = `"${indo.text}"`;
+        refEl.innerText = `QS. ${arab.surah.englishName} : ${arab.numberInSurah}`;
+        currentQuranAudioUrl = audioEd.audio || '';
+
+        if (advanceNext) {
+            showToast(`Menampilkan ${refEl.innerText}`);
+        }
+    } catch (error) {
+        // Pertahankan ayat default jika jaringan tidak tersedia
+    }
+}
+
+function updateQuranAudioButton(isPlaying) {
+    const btn = $('#quran-audio-btn');
+    if (!btn) return;
+    btn.innerHTML = isPlaying
+        ? '<i class="fa-solid fa-pause"></i> <span>Jeda</span>'
+        : '<i class="fa-solid fa-play"></i> <span>Murottal</span>';
+}
+
+function toggleQuranAudio() {
+    if (!currentQuranAudioUrl) {
+        showToast('Audio murottal belum tersedia. Pastikan koneksi internet aktif.');
+        return;
+    }
+
+    if (!quranAudioPlayer || quranAudioPlayer.src !== currentQuranAudioUrl) {
+        if (quranAudioPlayer) quranAudioPlayer.pause();
+        quranAudioPlayer = new Audio(currentQuranAudioUrl);
+        quranAudioPlayer.addEventListener('ended', () => updateQuranAudioButton(false));
+    }
+
+    if (quranAudioPlayer.paused) {
+        quranAudioPlayer.play().then(() => {
+            updateQuranAudioButton(true);
+            showToast('Memutar Murottal Syeikh Mishary Rashid Alafasy...');
+        }).catch(() => {
+            showToast('Gagal memutar audio murottal.');
+        });
+    } else {
+        quranAudioPlayer.pause();
+        updateQuranAudioButton(false);
+    }
+}
+
+/* =========================================================
+   JAM REAL-TIME, JADWAL SHOLAT & COUNTDOWN
+   ========================================================= */
 
 function updatePrayerTimesAndCountdown() {
     const now = new Date();
+
     const curHours = now.getHours();
     const curMinutes = now.getMinutes();
     const curSeconds = now.getSeconds();
-    const curTotalSec = curHours * 3600 + curMinutes * 60 + curSeconds;
 
-    // Update Jam Real-Time
+    const curTotalSec =
+        curHours * 3600 +
+        curMinutes * 60 +
+        curSeconds;
+
+    // Update jam real-time
     const clockEl = $('#live-clock');
+
     if (clockEl) {
-        clockEl.innerText = `${format2Digits(curHours)}:${format2Digits(curMinutes)}:${format2Digits(curSeconds)} WIB`;
+        clockEl.innerText =
+            `${format2Digits(curHours)}:` +
+            `${format2Digits(curMinutes)}:` +
+            `${format2Digits(curSeconds)} WIB`;
     }
 
-    // Hijri Date Calculation (Aproksimasi Standar Kemenag)
-    const hijriEl = $('#live-hijri');
-    if (hijriEl) {
-        const hijriMonths = ["Muharram", "Safar", "Rabiul Awwal", "Rabiul Akhir", "Jumadil Awwal", "Jumadil Akhir", "Rajab", "Sya'ban", "Ramadhan", "Syawwal", "Dzulqa'dah", "Dzulhijjah"];
-        // Nov 2026 ~= 1448 H Jumadil Ula
-        hijriEl.innerText = `14 Jumadil Awwal 1448 H`;
-    }
-
+    // Urutan jadwal sholat
     const prayerOrder = [
         { name: 'Imsak', time: PRAYER_SCHEDULE.Imsak },
         { name: 'Subuh', time: PRAYER_SCHEDULE.Subuh },
@@ -263,45 +498,92 @@ function updatePrayerTimesAndCountdown() {
     let nextSecDiff = Infinity;
     let currentActive = null;
 
+    // Mencari waktu sholat berikutnya
     for (let i = 0; i < prayerOrder.length; i++) {
-        const [h, m] = prayerOrder[i].time.split(':').map(Number);
+        const [h, m] =
+            prayerOrder[i].time.split(':').map(Number);
+
         const pSec = h * 3600 + m * 60;
+
         if (pSec > curTotalSec) {
             nextPrayer = prayerOrder[i];
             nextSecDiff = pSec - curTotalSec;
-            currentActive = i > 0 ? prayerOrder[i - 1].name : 'Isya';
+
+            currentActive =
+                i > 0 ? prayerOrder[i - 1].name : 'Isya';
+
             break;
         }
     }
 
-    // Jika lewat Isya malam ini -> next adalah Imsak besok
+    // Jika sudah melewati Isya, menuju Imsak besok
     if (!nextPrayer) {
-        nextPrayer = prayerOrder[0]; // Imsak besok
-        const [h, m] = prayerOrder[0].time.split(':').map(Number);
+        nextPrayer = prayerOrder[0];
+
+        const [h, m] =
+            prayerOrder[0].time.split(':').map(Number);
+
         const pSec = h * 3600 + m * 60;
-        nextSecDiff = (86400 - curTotalSec) + pSec;
+
+        nextSecDiff =
+            (86400 - curTotalSec) + pSec;
+
         currentActive = 'Isya';
     }
 
-    // Highlight card jadwal sholat
+    // Highlight kartu jadwal sholat
     $$('.prayer-card').forEach(card => {
         const prayerName = card.dataset.prayer;
-        card.classList.toggle('active', prayerName === currentActive);
+
+        card.classList.toggle(
+            'active',
+            prayerName === currentActive
+        );
     });
 
-    // Update Countdown Text
+    // Update countdown
     const countdownEl = $('#prayer-countdown');
     const nextNameEl = $('#next-prayer-name');
+
     if (countdownEl && nextPrayer) {
         const hrs = Math.floor(nextSecDiff / 3600);
-        const mins = Math.floor((nextSecDiff % 3600) / 60);
+
+        const mins = Math.floor(
+            (nextSecDiff % 3600) / 60
+        );
+
         const secs = nextSecDiff % 60;
-        countdownEl.innerText = `${format2Digits(hrs)}:${format2Digits(mins)}:${format2Digits(secs)}`;
-        if (nextNameEl) nextNameEl.innerText = `Menuju Adzan ${nextPrayer.name}`;
+
+        countdownEl.innerText =
+            `${format2Digits(hrs)}:` +
+            `${format2Digits(mins)}:` +
+            `${format2Digits(secs)}`;
+
+        if (nextNameEl) {
+            nextNameEl.innerText =
+                `Menuju Adzan ${nextPrayer.name}`;
+        }
     }
 }
+
+/* =========================================================
+   MENJALANKAN SEMUA FITUR
+   ========================================================= */
+
+// Jam dan countdown diperbarui setiap detik
 setInterval(updatePrayerTimesAndCountdown, 1000);
+
+// Jalankan saat website dibuka
 updatePrayerTimesAndCountdown();
+
+// Ambil jadwal sholat Kemenag RI, tanggal Hijriah, cuaca Solo & ayat pilihan dari API
+fetchLivePrayerAndHijri();
+fetchSurakartaWeather();
+fetchQuranAyah(false);
+
+// Perbarui jadwal sholat & Hijriah setiap 1 jam, cuaca setiap 15 menit
+setInterval(fetchLivePrayerAndHijri, 3600000);
+setInterval(fetchSurakartaWeather, 900000);
 
 /* ==========================================================================
    6. AUDIO ADZAN & SUASANA ISLAMI (WEB AUDIO API SYNTHESIZER & CHIME)
@@ -382,19 +664,45 @@ function toggleAmbientAudio() {
 }
 
 /* ==========================================================================
-   7. KOMPAS ARAH KIBLAT INTERAKTIF (SURAKARTA: 294.5° WNW)
+   7. KOMPAS ARAH KIBLAT INTERAKTIF (ALADHAN QIBLA API: SURAKARTA)
    ========================================================================== */
-const QIBLA_SURAKARTA = 294.5;
-function initQiblaCompass() {
+let QIBLA_SURAKARTA = 294.54;
+
+function applyQiblaAngle(angleDeg, sourceLabel = '') {
     const needle = $('#qibla-needle');
-    const dial = $('#compass-dial');
     const degDisplay = $('#qibla-degree');
+    const needleLabel = $('#qibla-needle-label');
+    const rounded = Number(angleDeg).toFixed(2);
+
     if (needle) {
-        needle.style.transform = `rotate(${QIBLA_SURAKARTA}deg)`;
+        needle.style.transform = `rotate(${rounded}deg)`;
     }
     if (degDisplay) {
-        degDisplay.innerText = `${QIBLA_SURAKARTA}° Barat Laut`;
+        degDisplay.innerText = `${rounded}° Barat Laut${sourceLabel ? ` (${sourceLabel})` : ''}`;
     }
+    if (needleLabel) {
+        needleLabel.innerText = `Jarum Hijau Mengarah ke Ka'bah (${rounded}°)`;
+    }
+}
+
+async function fetchLiveQiblaDirection() {
+    try {
+        const res = await fetch(`https://api.aladhan.com/v1/qibla/${MASJID_COORDS.lat}/${MASJID_COORDS.lon}`);
+        if (!res.ok) throw new Error('Gagal mengambil API Kiblat');
+        const json = await res.json();
+        if (json.code === 200 && typeof json.data?.direction === 'number') {
+            QIBLA_SURAKARTA = json.data.direction;
+            applyQiblaAngle(QIBLA_SURAKARTA);
+        }
+    } catch (error) {
+        // Pertahankan sudut default Surakarta (294.54°)
+    }
+}
+
+function initQiblaCompass() {
+    const dial = $('#compass-dial');
+    applyQiblaAngle(QIBLA_SURAKARTA);
+    fetchLiveQiblaDirection();
 
     // Jika perangkat memiliki sensor gyroscope (misal ponsel)
     if (window.DeviceOrientationEvent) {
@@ -952,7 +1260,8 @@ function adjustFontSize(delta) {
 
 /* ==========================================================================
    16. DUKUNGAN MULTI-BAHASA (ID, EN, AR)
-   ========================================================================== */
+   ==================================================================
+   ======== */
 const TRANSLATIONS = {
     id: {
         brand: 'Sheikh Zayed',
@@ -1001,3 +1310,5 @@ function switchLanguage(lang) {
 
     showToast(`Bahasa diubah ke: ${lang.toUpperCase()}`);
 }
+
+
